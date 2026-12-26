@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.os.Build
 import com.tzerone.tzphotoedit.model.ImageLayer
 import com.tzerone.tzphotoedit.model.MediaImportHelper
@@ -462,5 +463,38 @@ object WarpEngine {
             }
             file.absolutePath
         }.getOrNull()
+    }
+
+    /**
+     * Computes the tight bounding Rect of pixels with non-zero alpha.
+     * Uses a single row buffer to avoid full-frame IntArray allocations.
+     */
+    fun extractNonZeroRect(bmp: Bitmap): Rect {
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) {
+            return Rect(0, 0, 1, 1)
+        }
+        val w = bmp.width
+        val h = bmp.height
+        val row = IntArray(w)
+        var minX = w
+        var minY = h
+        var maxX = -1
+        var maxY = -1
+        for (y in 0 until h) {
+            bmp.getPixels(row, 0, w, 0, y, w, 1)
+            for (x in 0 until w) {
+                if ((row[x] ushr 24) != 0) {
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                }
+            }
+        }
+        return if (maxX < minX || maxY < minY) {
+            Rect(0, 0, 1, 1)
+        } else {
+            Rect(minX, minY, maxX + 1, maxY + 1)
+        }
     }
 }
