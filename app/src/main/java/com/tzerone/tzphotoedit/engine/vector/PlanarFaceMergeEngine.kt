@@ -189,12 +189,22 @@ internal fun PlanarShapeBuilderMath.mergeFacesImpl(
         nextEdge[e] = outList[(tPos - 1 + deg) % deg]
     }
 
-    // Partition planar edges into minimal cycles and record whether each cycle is inside the selected union
+    // Partition planar edges into positive (face-outer) and negative (hole/envelope) cycles.
+    // Disconnected interior hole rings produce negative-area cycles whose enclosing positive face
+    // must be assigned via point-in-polygon nesting so hole boundaries are preserved and nested
+    // cores merge cleanly.
     val cycleOfEdge = IntArray(halfEdges.size) { -1 }
-    val cycleIsInside = ArrayList<Boolean>(64)
+    val cyclePtsList = ArrayList<List<Pt>>(64)
     val cycleEdgeSeqs = ArrayList<List<Int>>(64)
     val cycleAreas = ArrayList<Double>(64)
     val cyclePerimeters = ArrayList<Double>(64)
+    val cycleMinX = ArrayList<Double>(64)
+    val cycleMinY = ArrayList<Double>(64)
+    val cycleMaxX = ArrayList<Double>(64)
+    val cycleMaxY = ArrayList<Double>(64)
+    val negCyclesPts = ArrayList<List<Pt>>(16)
+    val negCyclesEdgeSeqs = ArrayList<List<Int>>(16)
+    val negCyclesAbsAreas = ArrayList<Double>(16)
     val visited = BooleanArray(halfEdges.size)
 
     for (startEdge in halfEdges.indices) {
@@ -218,21 +228,91 @@ internal fun PlanarShapeBuilderMath.mergeFacesImpl(
         if (!closed || cyclePts.size < 3) continue
         val signedArea = computeSignedArea(cyclePts)
         if (signedArea > 1e-4) {
-            val pt = findInteriorPoint(cyclePts, emptyList())
-            val inside = pt != null && closedPolys.any { poly -> if (poly.useNonZeroWinding) PlanarShapeBuilderMath.isPointInNonZeroRings(pt, poly.rings) else isPointInEvenOddRings(pt, poly.rings) }
-            val cIdx = cycleIsInside.size
-            cycleIsInside.add(inside)
-            cycleEdgeSeqs.add(edgeSeq)
-            cycleAreas.add(signedArea)
+            var minX = Double.POSITIVE_INFINITY
+            var minY = Double.POSITIVE_INFINITY
+            var maxX = Double.NEGATIVE_INFINITY
+            var maxY = Double.NEGATIVE_INFINITY
             var perim = 0.0
             for (k in cyclePts.indices) {
                 val a = cyclePts[k]
                 val b = cyclePts[(k + 1) % cyclePts.size]
+                if (a.x < minX) minX = a.x
+                if (a.y < minY) minY = a.y
+                if (a.x > maxX) maxX = a.x
+                if (a.y > maxY) maxY = a.y
                 perim += hypot(b.x - a.x, b.y - a.y)
             }
+            val cIdx = cyclePtsList.size
+            cyclePtsList.add(cyclePts)
+            cycleEdgeSeqs.add(edgeSeq)
+            cycleAreas.add(signedArea)
             cyclePerimeters.add(perim)
+            cycleMinX.add(minX)
+            cycleMinY.add(minY)
+            cycleMaxX.add(maxX)
+            cycleMaxY.add(maxY)
             for (he in edgeSeq) cycleOfEdge[he] = cIdx
+        } else if (signedArea < -1e-4) {
+            negCyclesPts.add(cyclePts)
+            negCyclesEdgeSeqs.add(edgeSeq)
+            negCyclesAbsAreas.add(-signedArea)
         }
+    }
+
+    // Nest positive cycles (to exclude disconnected inner holes when sampling interior points)
+    // and assign each negative cycle to its tightest enclosing positive face.
+    val posOrder = (0 until cyclePtsList.size).sortedBy { cycleAreas[it] }
+    val directHoles = Array(cyclePtsList.size) { ArrayList<List<Pt>>() }
+    val samplePts = Array<Pt?>(cyclePtsList.size) { null }
+    for (ordIdx in posOrder.indices) {
+        val innerIdx = posOrder[ordIdx]
+        val innerPt = findInteriorPoint(cyclePtsList[innerIdx], emptyList()) ?: continue
+        samplePts[innerIdx] = innerPt
+        val innerArea = cycleAreas[innerIdx]
+        for (outerOrd in (ordIdx + 1) until posOrder.size) {
+            val outerIdx = posOrder[outerOrd]
+            if (innerArea >= cycleAreas[outerIdx] - 0.5) continue
+            if (innerPt.x <= cycleMinX[outerIdx] || innerPt.x >= cycleMaxX[outerIdx] ||
+                innerPt.y <= cycleMinY[outerIdx] || innerPt.y >= cycleMaxY[outerIdx]
+            ) continue
+            if (isPointInPolygon(innerPt, cyclePtsList[outerIdx])) {
+                directHoles[outerIdx].add(cyclePtsList[innerIdx])
+                break
+            }
+        }
+    }
+
+    for (nIdx in negCyclesPts.indices) {
+        val nPts = negCyclesPts[nIdx]
+        val nArea = negCyclesAbsAreas[nIdx]
+        val nPt = findInteriorPoint(nPts, emptyList()) ?: continue
+        for (outerIdx in posOrder) {
+            if (nArea >= cycleAreas[outerIdx] - 0.5) continue
+            if (nPt.x <= cycleMinX[outerIdx] || nPt.x >= cycleMaxX[outerIdx] ||
+                nPt.y <= cycleMinY[outerIdx] || nPt.y >= cycleMaxY[outerIdx]
+            ) continue
+            if (isPointInPolygon(nPt, cyclePtsList[outerIdx])) {
+                for (he in negCyclesEdgeSeqs[nIdx]) {
+                    cycleOfEdge[he] = outerIdx
+                }
+                break
+            }
+        }
+    }
+
+    val cycleIsInside = ArrayList<Boolean>(cyclePtsList.size)
+    for (cIdx in cyclePtsList.indices) {
+        val holesOfFace = directHoles[cIdx]
+        val pt = if (holesOfFace.isEmpty()) {
+            samplePts[cIdx] ?: findInteriorPoint(cyclePtsList[cIdx], emptyList())
+        } else {
+            findInteriorPoint(cyclePtsList[cIdx], holesOfFace)
+        }
+        val inside = pt != null && closedPolys.any { poly ->
+            if (poly.useNonZeroWinding) PlanarShapeBuilderMath.isPointInNonZeroRings(pt, poly.rings)
+            else isPointInEvenOddRings(pt, poly.rings)
+        }
+        cycleIsInside.add(inside)
     }
 
     // Absorb micro-sliver seam pockets sandwiched between INSIDE faces so touching flattened curves
